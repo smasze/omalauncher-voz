@@ -94,6 +94,7 @@ jobs:
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           cp app/build/outputs/apk/foss/release/app-foss-release.apk omalauncher-voz.apk
           sha256sum omalauncher-voz.apk > SHA256SUMS
