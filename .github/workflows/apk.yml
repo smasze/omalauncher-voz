@@ -1,0 +1,101 @@
+name: voz-apk
+
+# Compila "Omalauncher voz": Omalauncher upstream en un commit fijo + los parches de patches/,
+# firmado con la clave de los secrets, y publica el release `voz` con el APK.
+# Requisitos en Settings → Secrets: KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM_REPO: SimonSchubert/omalauncher
+  UPSTREAM_SHA: b0ae6c8c5ba23d95357470bc2c4ba2b6e6f1cead
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Upstream
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ env.UPSTREAM_SHA }}
+
+      - name: Parches
+        uses: actions/checkout@v7
+        with:
+          path: .voz
+
+      - name: Aplicar parches
+        run: |
+          for p in .voz/patches/*.patch; do
+            echo "aplicando $p"
+            patch -p1 --forward --batch < "$p"
+          done
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      - name: Fetch proot
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq libarchive-tools
+          ndk=$(sed -n 's/^NDK_VERSION=//p' scripts/fetch-proot.sh)
+          [ -d "$ANDROID_HOME/ndk/$ndk" ] || yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$ndk" >/dev/null
+          scripts/fetch-proot.sh
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            build/zig
+            ~/.cache/zig
+          key: ghostty-vt-${{ runner.os }}-${{ hashFiles('scripts/fetch-ghostty-vt.sh') }}
+
+      - name: Build libghostty-vt
+        run: scripts/fetch-ghostty-vt.sh
+
+      - uses: actions/cache@v6
+        id: sherpa
+        with:
+          path: app/libs
+          key: sherpa-onnx-${{ runner.os }}-${{ hashFiles('scripts/fetch-sherpa.sh') }}
+
+      - name: Build sherpa-onnx
+        if: steps.sherpa.outputs.cache-hit != 'true'
+        run: |
+          cmake=$(sed -n 's/^CMAKE_VERSION=//p' scripts/fetch-sherpa.sh)
+          [ -d "$ANDROID_HOME/cmake/$cmake" ] || yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "cmake;$cmake" >/dev/null
+          JAVA_HOME=$JAVA_HOME_17_X64 scripts/fetch-sherpa.sh
+
+      - name: Write the signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/voz.p12"
+          cat > keystore.properties <<KEY
+          storeFile=$RUNNER_TEMP/voz.p12
+          storePassword=$KEYSTORE_PASSWORD
+          keyAlias=$KEY_ALIAS
+          keyPassword=$KEY_PASSWORD
+          KEY
+
+      - name: Build the APK
+        run: ./gradlew :app:assembleFossRelease
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/foss/release/app-foss-release.apk omalauncher-voz.apk
+          sha256sum omalauncher-voz.apk > SHA256SUMS
+          gh release delete voz --yes --cleanup-tag 2>/dev/null || true
+          gh release create voz omalauncher-voz.apk SHA256SUMS --title "Omalauncher voz" --notes "Omalauncher voz (${{ env.UPSTREAM_REPO }}@${UPSTREAM_SHA:0:7} + parche de voz continua para Cortex). Instalar con Play Protect → Más detalles → Instalar de todos modos."
